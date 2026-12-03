@@ -7,7 +7,10 @@ from configuration import (
     document_to_csv,
     equipment_from_document,
 )
-from equipment import Equipment, Register, WritableRegister, float_to_registers, sine
+from equipment import (
+    Coil, Equipment, Register, WritableRegister, coil_gated, float_to_registers,
+    manual_override, sine,
+)
 from instances.Trainer.devices import CRAH_UNITS
 
 
@@ -24,7 +27,10 @@ EXPECTED_HOLDING_TYPES = {
     **dict.fromkeys((6, 11, 15, 21, 25, 28, 110, 112), "uint16"),
     **dict.fromkeys((80, 82, 84, 86, 88, 90, 106, 108), "uint32"),
 }
-EXPECTED_COILS = {0, 1, 7, 8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}
+EXPECTED_COILS = {
+    0, 1, 7, 8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    *range(100, 108),
+}
 
 
 def read_float(slave, address: int) -> float:
@@ -99,6 +105,196 @@ class CrahV2Tests(unittest.TestCase):
         slave = rebuilt.make_context()
         rebuilt.update(slave, 0)
         self.assertEqual(slave.getValues(3, 0, 4), [0x5678, 0x1234, 0xFFFD, 1500])
+
+    def test_each_fan_breaker_controls_only_its_fan_after_config_round_trip(self) -> None:
+        document = document_from_equipment(CRAH_UNITS)
+        self.assertEqual(document_from_csv(document_to_csv(document)), document)
+        devices = equipment_from_document(document_from_csv(document_to_csv(document)))
+        for device in devices:
+            slave = device.make_context()
+            other_slave = device.make_context()
+            device.update(slave, 15)
+            device.update(other_slave, 15)
+            feedback_addresses = (6, 11, 28, 21, 25, 15, 110, 112)
+            speeds = [slave.getValues(3, address, 1)[0] for address in feedback_addresses]
+            powers = [read_float(slave, address) for address in range(130, 146, 2)]
+            for fan, feedback in enumerate(feedback_addresses):
+                with self.subTest(unit_id=device.unit_id, fan=fan + 1):
+                    self.assertTrue(slave.getValues(1, 100 + fan, 1)[0])
+                    slave.setValues(5, 100 + fan, [False])
+                    device.update(slave, 15)
+                    self.assertFalse(slave.getValues(1, 100 + fan, 1)[0])
+                    for other, address in enumerate(feedback_addresses):
+                        self.assertEqual(
+                            slave.getValues(3, address, 1)[0], 0 if other == fan else speeds[other]
+                        )
+                        self.assertAlmostEqual(
+                            read_float(slave, 130 + other * 2), 0 if other == fan else powers[other]
+                        )
+                    self.assertAlmostEqual(
+                        read_float(slave, 146), sum(powers) - powers[fan], places=4
+                    )
+                    self.assertFalse(slave.getValues(1, 10, 1)[0])
+                    self.assertEqual(other_slave.getValues(3, feedback, 1)[0], speeds[fan])
+                    slave.setValues(5, 100 + fan, [True])
+                    device.update(slave, 15)
+                    self.assertEqual(slave.getValues(3, feedback, 1)[0], speeds[fan])
+                    self.assertAlmostEqual(read_float(slave, 146), sum(powers), places=4)
+
+            slave.setValues(15, 100, [False] * 8)
+            device.update(slave, 30)
+            self.assertEqual(read_float(slave, 146), 0)
+            for address in feedback_addresses:
+                self.assertEqual(slave.getValues(3, address, 1)[0], 0)
+            for address in range(130, 146, 2):
+                self.assertEqual(read_float(slave, address), 0)
+            slave.setValues(15, 100, [True] * 8)
+            device.update(slave, 30)
+            device.update(other_slave, 30)
+            self.assertEqual(slave.getValues(3, 0, 171), other_slave.getValues(3, 0, 171))
+
+    def test_coil_gating_respects_one_based_addresses_and_word_order(self) -> None:
+        device = Equipment(
+            "One-based", 1, reverse_word_order=True,
+            coils=[Coil(1, "Breaker", True), Coil(2, "Auto", True)],
+            writable_holding_registers=[WritableRegister(3, "Manual command", 25)],
+            input_registers=[Register(1, "Power", coil_gated(
+                1, manual_override(2, 3, sine(0, 60, 2.5)),
+            ))],
+        )
+        slave = device.make_context()
+        device.update(slave, 0)
+        self.assertEqual(slave.getValues(4, 0, 2), list(float_to_registers(2.5))[::-1])
+        slave.setValues(5, 0, [False])
+        device.update(slave, 0)
+        self.assertEqual(slave.getValues(4, 0, 2), [0, 0])
+        slave.setValues(5, 0, [True])
+        slave.setValues(5, 1, [False])
+        slave.setValues(16, 2, list(float_to_registers(50))[::-1])
+        device.update(slave, 0)
+        self.assertEqual(slave.getValues(4, 0, 2), list(float_to_registers(50))[::-1])
+
+    def test_enable_commands_override_manual_and_preserve_controls(self) -> None:
+        device = equipment_from_document(document_from_equipment([CRAH_UNITS[0]]))[0]
+        slave = device.make_context()
+        slave.setValues(5, 7, [False])
+        slave.setValues(5, 1, [False])
+        slave.setValues(16, 72, list(float_to_registers(50)))
+        slave.setValues(16, 55, list(float_to_registers(30)))
+        slave.setValues(5, 100, [False])
+        device.update(slave, 15)
+        expected = slave.getValues(3, 0, 171)
+
+        slave.setValues(5, 0, [False])
+        device.update(slave, 20)
+        for address in (2, *range(130, 148, 2)):
+            self.assertEqual(read_float(slave, address), 0)
+        for address in (6, 11, 28, 21, 25, 15, 110, 112):
+            self.assertEqual(slave.getValues(3, address, 1)[0], 0)
+        self.assertAlmostEqual(read_float(slave, 0), 30)
+        self.assertAlmostEqual(read_float(slave, 128), 30)
+
+        slave.setValues(5, 0, [True])
+        slave.setValues(5, 8, [False])
+        device.update(slave, 25)
+        for address in (0, 2, 37, 126, 128, *range(130, 148, 2)):
+            self.assertEqual(read_float(slave, address), 0)
+        for address in (6, 11, 28, 21, 25, 15, 110, 112):
+            self.assertEqual(slave.getValues(3, address, 1)[0], 0)
+        self.assertGreater(read_float(slave, 31), 0)
+        self.assertGreater(read_float(slave, 78), 0)
+        self.assertAlmostEqual(read_float(slave, 55), 30)
+        self.assertAlmostEqual(read_float(slave, 72), 50)
+        self.assertFalse(slave.getValues(1, 100, 1)[0])
+        self.assertFalse(slave.getValues(1, 10, 1)[0])
+
+        slave.setValues(5, 8, [True])
+        device.update(slave, 15)
+        self.assertEqual(slave.getValues(3, 0, 171), expected)
+
+    def test_auto_manual_modes_follow_live_commands_and_return_to_auto(self) -> None:
+        document = document_from_equipment(CRAH_UNITS)
+        devices = equipment_from_document(document_from_csv(document_to_csv(document)))
+        for device in devices:
+            slave = device.make_context()
+            device.update(slave, 15)
+            auto_command = read_float(slave, 2)
+            auto_valve = read_float(slave, 0)
+            for auto, pid_manual in ((False, False), (False, True), (True, True)):
+                for command, percent in ((50, 50), (25, 25), (-10, 0), (120, 100)):
+                    with self.subTest(unit=device.unit_id, auto=auto, pid=pid_manual, command=command):
+                        slave.setValues(5, 7, [auto])
+                        slave.setValues(5, 18, [pid_manual])
+                        slave.setValues(5, 1, [False])
+                        slave.setValues(16, 72, list(float_to_registers(command)))
+                        slave.setValues(16, 55, list(float_to_registers(command)))
+                        device.update(slave, 15)
+                        self.assertAlmostEqual(read_float(slave, 2), percent)
+                        for address in (6, 11, 28, 21, 25, 15, 110, 112):
+                            self.assertEqual(slave.getValues(3, address, 1)[0], percent * 18)
+                        for address in (0, 37, 126, 128):
+                            self.assertAlmostEqual(read_float(slave, address), percent)
+                        self.assertAlmostEqual(read_float(slave, 72), command)
+                        self.assertAlmostEqual(
+                            read_float(slave, 146),
+                            sum(read_float(slave, address) for address in range(130, 146, 2)),
+                            places=4,
+                        )
+                        if percent == 0:
+                            self.assertEqual(read_float(slave, 146), 0)
+                        else:
+                            self.assertGreater(read_float(slave, 146), 0)
+            slave.setValues(5, 7, [True])
+            slave.setValues(5, 18, [False])
+            slave.setValues(5, 1, [True])
+            device.update(slave, 15)
+            self.assertAlmostEqual(read_float(slave, 2), auto_command)
+            self.assertAlmostEqual(read_float(slave, 0), auto_valve)
+
+    def test_non_finite_manual_commands_stop_outputs_and_report_error(self) -> None:
+        device = CRAH_UNITS[0]
+        slave = device.make_context()
+        slave.setValues(5, 7, [False])
+        slave.setValues(5, 1, [False])
+        for value in (float("nan"), float("inf"), float("-inf")):
+            slave.setValues(16, 72, list(float_to_registers(value)))
+            slave.setValues(16, 55, list(float_to_registers(value)))
+            with self.subTest(value=value), self.assertLogs("equipment", level="ERROR") as logged:
+                device.update(slave, 0)
+                self.assertIn("forcing output to zero", logged.output[0])
+                for address in (0, 2, 37, 126, 128, *range(130, 148, 2)):
+                    self.assertEqual(read_float(slave, address), 0)
+                self.assertEqual(slave.getValues(3, 6, 1)[0], 0)
+
+    def test_invalid_manual_references_and_scales_are_rejected(self) -> None:
+        for changes in (
+            {"auto_coil": 99}, {"manual_coil": 99}, {"manual_register": 73},
+            {"manual_register": 80}, {"manual_register": True},
+            {"manual_scale": -1}, {"manual_scale": float("nan")},
+        ):
+            document = document_from_equipment([CRAH_UNITS[0]])
+            document["devices"][0]["holding_registers"][2]["automation"] = {
+                "type": "manual_override", "auto_coil": 7, "manual_register": 72,
+                "manual_scale": 18,
+                "source": {"type": "sine", "amplitude": 0, "period": 60, "offset": 1170},
+                **changes,
+            }
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                equipment_from_document(document)
+
+    def test_invalid_breaker_automation_is_rejected(self) -> None:
+        for automation in (
+            {"type": "coil_gated", "coil": 99, "source": {"type": "sine", "amplitude": 0, "period": 60, "offset": 1}},
+            {"type": "coil_gated", "coil": True, "source": {"type": "sine", "amplitude": 0, "period": 60, "offset": 1}},
+            {"type": "sum", "terms": []},
+            {"type": "sum", "terms": [{"type": "coil_gated", "coil": 99, "source": {"type": "sine", "amplitude": 0, "period": 60, "offset": 1}}]},
+            {"type": "coil_gated", "coil": 100, "source": {"type": "sine", "amplitude": 0, "period": 60, "offset": 65536}},
+        ):
+            document = document_from_equipment([CRAH_UNITS[0]])
+            feedback = document["devices"][0]["holding_registers"][2]
+            feedback["automation"] = automation
+            with self.subTest(automation=automation), self.assertRaises(ValueError):
+                equipment_from_document(document)
 
     def test_invalid_integer_values_and_overlapping_widths_are_rejected(self) -> None:
         cases = [

@@ -32,7 +32,9 @@ def automation_to_dict(automation: tuple[str, dict[str, Any]]) -> dict[str, Any]
         "type": kind,
         **{
             key: automation_to_dict(value)
-            if key in {"temperature", "humidity"}
+            if key in {"temperature", "humidity", "source"}
+            else [automation_to_dict(term) for term in value]
+            if key == "terms"
             else value
             for key, value in settings.items()
         },
@@ -42,7 +44,9 @@ def automation_to_dict(automation: tuple[str, dict[str, Any]]) -> dict[str, Any]
 def automation_from_dict(data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     settings = {
         key: automation_from_dict(value)
-        if key in {"temperature", "humidity"}
+        if key in {"temperature", "humidity", "source"}
+        else [automation_from_dict(term) for term in value]
+        if key == "terms"
         else value
         for key, value in data.items()
         if key != "type"
@@ -247,7 +251,10 @@ def validate_equipment(devices: list[Equipment]) -> None:
                 raise ValueError(f"{label}: {error}") from error
         for register in [*device.holding_registers, *device.input_registers]:
             label = f"{device.name}: {register.name}"
-            _validate_automation(register.automation, label)
+            _validate_automation(
+                register.automation, label, {coil.address for coil in device.coils},
+                {point.address for point in device.writable_holding_registers if point.data_type == "float32"},
+            )
             _validate_integer_automation(register, label)
 
 
@@ -274,14 +281,7 @@ def _validate_integer_automation(register: Register, label: str) -> None:
     limits = INTEGER_REGISTER_LIMITS.get(register.data_type)
     if limits is None:
         return
-    kind, settings = register.automation
-    if kind == "sine":
-        amplitude = abs(settings["amplitude"])
-        low, high = settings["offset"] - amplitude, settings["offset"] + amplitude
-    elif kind == "linear":
-        low, high = sorted((settings["start"], settings["end"]))
-    else:
-        raise ValueError(f"{label}: integer registers support only sine and linear automation")
+    low, high = _automation_range(register.automation, label)
     if low < limits[0] or high > limits[1]:
         raise ValueError(
             f"{label}: automation range must be between {limits[0]} and {limits[1]} "
@@ -289,21 +289,71 @@ def _validate_integer_automation(register: Register, label: str) -> None:
         )
 
 
-def _validate_automation(automation: tuple[str, dict[str, Any]], label: str) -> None:
+def _automation_range(
+    automation: tuple[str, dict[str, Any]], label: str
+) -> tuple[float, float]:
+    kind, settings = automation
+    if kind == "sine":
+        amplitude = abs(settings["amplitude"])
+        return settings["offset"] - amplitude, settings["offset"] + amplitude
+    if kind == "linear":
+        return min(settings["start"], settings["end"]), max(settings["start"], settings["end"])
+    if kind == "coil_gated":
+        low, high = _automation_range(settings["source"], label)
+        return min(0, low), max(0, high)
+    if kind == "manual_override":
+        low, high = _automation_range(settings["source"], label)
+        return min(0, low), max(100 * settings["manual_scale"], high)
+    if kind == "sum":
+        ranges = [_automation_range(term, label) for term in settings["terms"]]
+        return sum(low for low, _ in ranges), sum(high for _, high in ranges)
+    raise ValueError(f"{label}: integer registers require sine or linear sources")
+
+
+def _validate_automation(
+    automation: tuple[str, dict[str, Any]], label: str, coils: set[int],
+    writable_floats: set[int],
+) -> None:
     kind, settings = automation
     required = {
         "sine": ("amplitude", "period", "offset"),
         "linear": ("duration", "start", "end"),
         "dew_point_fahrenheit": ("temperature", "humidity"),
+        "coil_gated": ("coil", "source"),
+        "sum": ("terms",),
+        "manual_override": ("auto_coil", "manual_register", "manual_scale", "source"),
     }
     if kind not in required:
         raise ValueError(f"{label}: unsupported automation type {kind!r}")
     missing = [key for key in required[kind] if key not in settings]
     if missing:
         raise ValueError(f"{label}: missing automation setting {missing[0]!r}")
+    if kind in {"coil_gated", "manual_override"}:
+        coil_keys = ["coil"] if kind == "coil_gated" else ["auto_coil"]
+        if kind == "manual_override" and "manual_coil" in settings:
+            coil_keys.append("manual_coil")
+        for key in coil_keys:
+            coil = settings[key]
+            if isinstance(coil, bool) or not isinstance(coil, int) or coil not in coils:
+                raise ValueError(f"{label}: {key} must reference a configured coil address")
+        if kind == "manual_override":
+            address = settings["manual_register"]
+            if isinstance(address, bool) or not isinstance(address, int) or address not in writable_floats:
+                raise ValueError(f"{label}: manual_register must reference a writable float32 register")
+            scale = settings["manual_scale"]
+            if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale < 0:
+                raise ValueError(f"{label}: manual_scale must be a non-negative finite number")
+        _validate_automation(settings["source"], f"{label} source", coils, writable_floats)
+        return
+    if kind == "sum":
+        if not isinstance(settings["terms"], list) or not settings["terms"]:
+            raise ValueError(f"{label}: sum terms must be a non-empty list")
+        for term in settings["terms"]:
+            _validate_automation(term, f"{label} term", coils, writable_floats)
+        return
     if kind == "dew_point_fahrenheit":
-        _validate_automation(settings["temperature"], f"{label} temperature")
-        _validate_automation(settings["humidity"], f"{label} humidity")
+        _validate_automation(settings["temperature"], f"{label} temperature", coils, writable_floats)
+        _validate_automation(settings["humidity"], f"{label} humidity", coils, writable_floats)
         return
     for key in required[kind]:
         value = settings[key]

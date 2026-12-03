@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import logging
 import math
 import struct
 from typing import Any
@@ -25,6 +26,30 @@ def linear(duration: float, start: float, end: float, loop: bool = True) -> Auto
 
 def dew_point_fahrenheit(temperature: Automation, humidity: Automation) -> Automation:
     return "dew_point_fahrenheit", {"temperature": temperature, "humidity": humidity}
+
+
+def coil_gated(coil: int, source: Automation) -> Automation:
+    return "coil_gated", {"coil": coil, "source": source}
+
+
+def sum_automation(terms: list[Automation]) -> Automation:
+    return "sum", {"terms": terms}
+
+
+def manual_override(
+    auto_coil: int,
+    manual_register: int,
+    source: Automation,
+    manual_scale: float = 1.0,
+    manual_coil: int | None = None,
+) -> Automation:
+    return "manual_override", {
+        "auto_coil": auto_coil,
+        "manual_register": manual_register,
+        "source": source,
+        "manual_scale": manual_scale,
+        **({"manual_coil": manual_coil} if manual_coil is not None else {}),
+    }
 
 
 def float_to_registers(value: float) -> tuple[int, int]:
@@ -59,9 +84,34 @@ def register_to_values(value: float, data_type: str) -> tuple[int, ...]:
     return (integer_value & 0xFFFF,)
 
 
-def automation_value(automation: Automation, elapsed: float) -> float:
+def automation_value(
+    automation: Automation,
+    elapsed: float,
+    coils: dict[int, bool] | None = None,
+    holding_values: dict[int, float] | None = None,
+) -> float:
     kind, settings = automation
 
+    if kind == "coil_gated":
+        if coils is None:
+            raise ValueError("Coil-gated automation requires live coil values")
+        return automation_value(settings["source"], elapsed, coils, holding_values) if coils[settings["coil"]] else 0.0
+    if kind == "manual_override":
+        if coils is None or holding_values is None:
+            raise ValueError("Manual override automation requires live coils and holding values")
+        manual_coil = settings.get("manual_coil")
+        if coils[settings["auto_coil"]] and (manual_coil is None or not coils[manual_coil]):
+            return automation_value(settings["source"], elapsed, coils, holding_values)
+        command = holding_values[settings["manual_register"]]
+        if not math.isfinite(command):
+            logging.getLogger(__name__).error(
+                "Non-finite manual command at holding register %s; forcing output to zero",
+                settings["manual_register"],
+            )
+            return 0.0
+        return max(0.0, min(100.0, command)) * settings["manual_scale"]
+    if kind == "sum":
+        return sum(automation_value(term, elapsed, coils, holding_values) for term in settings["terms"])
     if kind == "sine":
         return settings["offset"] + settings["amplitude"] * math.sin(
             2 * math.pi * elapsed / settings["period"]
@@ -71,8 +121,8 @@ def automation_value(automation: Automation, elapsed: float) -> float:
         current = elapsed % duration if settings.get("loop", True) else min(elapsed, duration)
         return settings["start"] + (settings["end"] - settings["start"]) * current / duration
     if kind == "dew_point_fahrenheit":
-        temperature_f = automation_value(settings["temperature"], elapsed)
-        humidity = max(0.1, min(100.0, automation_value(settings["humidity"], elapsed)))
+        temperature_f = automation_value(settings["temperature"], elapsed, coils, holding_values)
+        humidity = max(0.1, min(100.0, automation_value(settings["humidity"], elapsed, coils, holding_values)))
         temperature_c = (temperature_f - 32.0) * 5.0 / 9.0
         alpha = math.log(humidity / 100.0) + (17.625 * temperature_c) / (
             243.04 + temperature_c
@@ -143,8 +193,20 @@ class Equipment:
         return address
 
     def update(self, slave: ModbusSlaveContext, elapsed: float) -> None:
-        self._update_registers(slave, 3, self.holding_registers, elapsed)
-        self._update_registers(slave, 4, self.input_registers, elapsed)
+        coils = {
+            coil.address: bool(slave.getValues(1, self.protocol_address(coil.address), 1)[0])
+            for coil in self.coils
+        }
+        holding_values: dict[int, float] = {}
+        for register in self.writable_holding_registers:
+            if register.data_type != "float32":
+                continue
+            values = slave.getValues(3, self.protocol_address(register.address), 2)
+            if self.reverse_word_order:
+                values = values[::-1]
+            holding_values[register.address] = struct.unpack(">f", struct.pack(">HH", *values))[0]
+        self._update_registers(slave, 3, self.holding_registers, elapsed, coils, holding_values)
+        self._update_registers(slave, 4, self.input_registers, elapsed, coils, holding_values)
 
     def _update_registers(
         self,
@@ -152,10 +214,12 @@ class Equipment:
         function_code: int,
         registers: list[Register],
         elapsed: float,
+        coils: dict[int, bool],
+        holding_values: dict[int, float],
     ) -> None:
         for register in registers:
             values = register_to_values(
-                automation_value(register.automation, elapsed), register.data_type
+                automation_value(register.automation, elapsed, coils, holding_values), register.data_type
             )
             if self.reverse_word_order:
                 values = values[::-1]

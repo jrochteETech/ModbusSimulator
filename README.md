@@ -29,15 +29,61 @@ The UI imports and exports both JSON and CSV. CSV is convenient for spreadsheet 
 device_name,unit_id,zero_based,reverse_word_order,point_type,address,point_name,initial_value,automation_type,automation_settings,data_type
 ```
 
-`point_type` is one of `coils`, `writable_holding_registers`, `holding_registers`, or `input_registers`. Register `data_type` is `float32` (the default when blank), `int16`, `uint16`, or `uint32`. Integer registers support sine and linear automation. Older CSV exports without the `data_type` column can still be imported. Automated registers store their parameters as JSON in `automation_settings`, which preserves nested dew-point definitions.
+`point_type` is one of `coils`, `writable_holding_registers`, `holding_registers`, or `input_registers`. Register `data_type` is `float32` (the default when blank), `int16`, `uint16`, or `uint32`. Integer registers support sine and linear sources, including coil-controlled sources and sums. Older CSV exports without the `data_type` column can still be imported. Automated registers store their parameters as JSON in `automation_settings`, which preserves nested definitions.
+
+The `coil_gated` automation uses a configured coil address and a nested `source`: `{"type":"coil_gated","coil":100,"source":{"type":"sine","amplitude":0.18,"period":55,"offset":1.6}}`. A false coil produces zero; a true coil evaluates the source at the current simulation time. The `sum` automation adds a non-empty list of nested automations in `terms`. Both support JSON/CSV import/export and the web point editor.
+
+The `manual_override` automation uses `auto_coil`, `manual_register` (a writable float32 point), `manual_scale`, and a nested automatic `source`. When `auto_coil` is false, or its optional `manual_coil` is true, the live manual value is clamped to 0-100 and multiplied by `manual_scale`. Otherwise the automatic source runs. Non-finite manual commands log an error and force the affected output to zero. This automation also round-trips through JSON/CSV and the point editor.
 
 ## Trainer CRAH_V2
 
-Trainer units 4-13 use the supplied CRAH_V2 map with eight fans and zero-based addresses. Configure the Ignition Modbus connection for zero-based addressing and matching 32-bit word order. Set each UDT's `Device` parameter to the connection name and `UnitID` to the corresponding unit. Telemetry is simulated; changing commands or setpoints does not control the simulated readings or alarms.
+Trainer units 4-13 use the supplied CRAH_V2 map with eight fans and zero-based addresses. Configure the Ignition Modbus connection for zero-based addressing and matching 32-bit word order. Set each UDT's `Device` parameter to the connection name and `UnitID` to the corresponding unit. The enable, auto/manual, and breaker controls below affect simulated outputs. Other setpoints, PID tuning, and alarm limits remain stored values without closed-loop control.
 
 The UDT's `RA_Fan_CTRL_SP` and `RAT_High_Lim_SP` both address `HRF120` and therefore share one value. The 33 UDT tags without OPC item paths cannot be mapped.
 
-The CRAH definitions replace the previous Trainer maps directly; no migration is needed. Rebuild the image and recreate Trainer to load them:
+### Enable and auto/manual controls
+
+| Point | Meaning |
+| --- | --- |
+| `C8` | Unit enable. False zeros fan command, all fan speeds/power, valve command/feedback, and CHW flow/flow percent. |
+| `C0` | Fan enable. False zeros fan command and all fan speeds/power, without changing CHW valve operation. |
+| `C7` | Fan auto mode. False selects the manual speed command. |
+| `C18` | Fan PID manual mode. True selects the manual speed command even when `C7` is true. |
+| `HRF72` | Manual fan speed command, in percent. |
+| `C1` | CHW valve auto mode. False selects the manual valve command. |
+| `HRF55` | Manual CHW valve position command, in percent. |
+
+All addresses are zero-based. For example, unit 4's fan enable is `ns=1;s=[Trainer]4.C0` and its manual speed is `ns=1;s=[Trainer]4.HRF72`.
+
+Enables and individual breakers override manual commands. Disabling a unit/fans does not rewrite mode coils, breaker states, or manual setpoints; re-enabling resumes the selected mode. Manual commands are limited to 0-100% for simulation without changing the stored value. Fan speed feedback is 18 RPM per percent; manual fan power is a simple linear estimate relative to each unit's nominal speed/power. A zero manual fan command produces zero speed and power. Valve feedback and flow percent follow the valve command; CHW flow retains the same simplified numeric scale.
+
+Automatic mode retains the existing waveforms, not a PID/thermal model. Temperature/pressure sensors and communications remain active when disabled; alarms are not synthesized from these controls.
+
+### Individual fan breakers in Ignition
+
+Each Trainer CRAH has eight additional writable Boolean coils. These are simulator extensions, not existing CRAH_V2 UDT tags. Add Boolean OPC tags to your UDT or screen's tag folder:
+
+| Fan | Breaker coil | Example OPC item path (connection `Trainer`, unit 4) |
+| --- | --- | --- |
+| 1 | 100 | `ns=1;s=[Trainer]4.C100` |
+| 2 | 101 | `ns=1;s=[Trainer]4.C101` |
+| 3 | 102 | `ns=1;s=[Trainer]4.C102` |
+| 4 | 103 | `ns=1;s=[Trainer]4.C103` |
+| 5 | 104 | `ns=1;s=[Trainer]4.C104` |
+| 6 | 105 | `ns=1;s=[Trainer]4.C105` |
+| 7 | 106 | `ns=1;s=[Trainer]4.C106` |
+| 8 | 107 | `ns=1;s=[Trainer]4.C107` |
+
+Replace `Trainer` with your Ignition connection name and `4` with the CRAH's unit ID (4-13). Bind each Ignition switch to its Boolean tag with write-back enabled:
+
+- **True / On / breaker closed:** the fan follows its auto/manual command if the unit and fans are enabled.
+- **False / Off / breaker open:** only that fan's speed feedback and power become zero.
+- Total fan power follows the remaining running fans. The Fan Fault alarm is unchanged.
+- Changes take effect on the next simulation update (every 0.5 seconds), plus Ignition's polling delay.
+
+All breakers default to **on**. Live writes remain until another write, configuration apply/import, or simulator restart; applies/restarts restore configured initial states. These switches do not model coast-down or temperature effects.
+
+Rebuild the image and recreate Trainer to load the new control definitions (a restart alone keeps the saved map):
 
 ```powershell
 docker compose up --build --force-recreate -d modbus-trainer

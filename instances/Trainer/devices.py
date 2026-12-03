@@ -1,11 +1,15 @@
 from equipment import (
+	Automation,
 	Coil,
 	Equipment,
 	Register,
 	WritableRegister,
+	coil_gated,
 	dew_point_fahrenheit,
 	linear,
+	manual_override,
 	sine,
+	sum_automation,
 )
 
 
@@ -46,10 +50,28 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 	temperature_period = 42.0 + index
 	fan_period = 55.0 + index * 2.0
 	fan_power = 1.6 + index * 0.1
-	valve_position = sine(7.5, 65.0 + index, 54.0 + load_shift)
+	valve_position = coil_gated(
+		8, manual_override(1, 55, sine(7.5, 65.0 + index, 54.0 + load_shift)),
+	)
 	fan_speed = sine(90.0, fan_period, (65.0 + load_shift) * 18.0)
 	fan_feedback_addresses = (6, 11, 28, 21, 25, 15, 110, 112)
 	fan_ecm_addresses = (80, 82, 84, 86, 88, 90, 106, 108)
+	fan_breaker_addresses = range(100, 108)
+
+	def fan_output(source: Automation, manual_scale: float = 1.0) -> Automation:
+		return coil_gated(
+			8, coil_gated(
+				0, manual_override(7, 72, source, manual_scale, manual_coil=18),
+			),
+		)
+
+	fan_speed = fan_output(fan_speed, 18.0)
+	fan_powers = [
+		coil_gated(address, fan_output(
+			sine(0.18, fan_period, fan_power), fan_power / (65.0 + load_shift),
+		))
+		for address in fan_breaker_addresses
+	]
 	return Equipment(
 		name=f"CRAH Unit {index + 1}",
 		unit_id=unit_id,
@@ -73,6 +95,10 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			Coil(23, "Alarms/SAT_Temp_Hi_Alm"),
 			Coil(24, "Alarms/SAT_Temp_Lo_Alm"),
 			Coil(25, "Alarms/Filter_DP_Hi_Alm"),
+			*[
+				Coil(address, f"Fan/Fan_{fan:02d}/Breaker_On", True)
+				for fan, address in enumerate(fan_breaker_addresses, start=1)
+			],
 		],
 		writable_holding_registers=[
 			WritableRegister(39, "CHW/PID/CHWV_PID_Cycle_Time", 1.0),
@@ -112,9 +138,9 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 		],
 		holding_registers=[
 			Register(0, "CHW/CHWV_Cmd", valve_position),
-			Register(2, "Fan/Fan_Spd_Cmd", sine(5.0, fan_period, 65.0 + load_shift)),
+			Register(2, "Fan/Fan_Spd_Cmd", fan_output(sine(5.0, fan_period, 65.0 + load_shift))),
 			*[
-				Register(address, f"Fan/Fan_{fan:02d}/Fan_Spd_Fdbk", fan_speed, data_type="uint16")
+				Register(address, f"Fan/Fan_{fan:02d}/Fan_Spd_Fdbk", coil_gated(99 + fan, fan_speed), data_type="uint16")
 				for fan, address in enumerate(fan_feedback_addresses, start=1)
 			],
 			Register(31, "Supply_Air/SAT", sine(1.0, temperature_period, 56.0 + temperature_shift)),
@@ -124,10 +150,10 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			Register(126, "CHW/CHW_Flow_Pct", valve_position),
 			Register(128, "CHW/CHW_Flow", valve_position),
 			*[
-				Register(130 + (fan - 1) * 2, f"Fan/Fan_{fan:02d}/Fan_Pwr", sine(0.18, fan_period, fan_power))
-				for fan in range(1, 9)
+				Register(130 + (fan - 1) * 2, f"Fan/Fan_{fan:02d}/Fan_Pwr", power)
+				for fan, power in enumerate(fan_powers, start=1)
 			],
-			Register(146, "Fan/Fan_Total_Pwr", sine(1.44, fan_period, fan_power * 8)),
+			Register(146, "Fan/Fan_Total_Pwr", sum_automation(fan_powers)),
 			Register(148, "CHW/CHWV_Deviation", sine(0.0, 60.0, 0.0)),
 			Register(164, "System/Filter_DP_Hi_Alm_Dly", sine(0.0, 60.0, 30.0), data_type="int16"),
 			Register(167, "System/Delta_T", sine(0.5, temperature_period, 19.0)),
