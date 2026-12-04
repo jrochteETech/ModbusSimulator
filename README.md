@@ -35,9 +35,11 @@ The `coil_gated` automation uses a configured coil address and a nested `source`
 
 The `manual_override` automation uses `auto_coil`, `manual_register` (a writable float32 point), `manual_scale`, and a nested automatic `source`. When `auto_coil` is false, or its optional `manual_coil` is true, the live manual value is clamped to 0-100 and multiplied by `manual_scale`. Otherwise the automatic source runs. Non-finite manual commands log an error and force the affected output to zero. This automation also round-trips through JSON/CSV and the point editor.
 
+Coils can have optional alarm `automation`, preserved through JSON/CSV (using the existing automation columns) and editable in the coil dialog. `threshold_alarm` compares holding-register points using `value_register` and `setpoint_register`, with optional `delay_register` in seconds, `low` (default false), and `absolute` (default false). `any_coil_off` takes a non-empty `coils` list of manually controlled coil addresses. Addresses use the device's configured base. Automated coils are recalculated each update, so direct writes are overwritten; coils without automation remain manually controlled.
+
 ## Trainer CRAH_V2
 
-Trainer units 4-13 use the supplied CRAH_V2 map with eight fans and zero-based addresses. Configure the Ignition Modbus connection for zero-based addressing and matching 32-bit word order. Set each UDT's `Device` parameter to the connection name and `UnitID` to the corresponding unit. The enable, auto/manual, and breaker controls below affect simulated outputs. Other setpoints, PID tuning, and alarm limits remain stored values without closed-loop control.
+Trainer units 4-13 use the supplied CRAH_V2 map with eight fans and zero-based addresses. Configure the Ignition Modbus connection for zero-based addressing and matching 32-bit word order. Set each UDT's `Device` parameter to the connection name and `UnitID` to the corresponding unit. The enable, auto/manual, and breaker controls below affect simulated outputs; alarm setpoints and delays control the mapped alarm coils. Other setpoints and PID tuning remain stored values without closed-loop control.
 
 The UDT's `RA_Fan_CTRL_SP` and `RAT_High_Lim_SP` both address `HRF120` and therefore share one value. The 33 UDT tags without OPC item paths cannot be mapped.
 
@@ -57,7 +59,25 @@ All addresses are zero-based. For example, unit 4's fan enable is `ns=1;s=[Train
 
 Enables and individual breakers override manual commands. Disabling a unit/fans does not rewrite mode coils, breaker states, or manual setpoints; re-enabling resumes the selected mode. Manual commands are limited to 0-100% for simulation without changing the stored value. Fan speed feedback is 18 RPM per percent; manual fan power is a simple linear estimate relative to each unit's nominal speed/power. A zero manual fan command produces zero speed and power. Valve feedback and flow percent follow the valve command; CHW flow retains the same simplified numeric scale.
 
-Automatic mode retains the existing waveforms, not a PID/thermal model. Temperature/pressure sensors and communications remain active when disabled; alarms are not synthesized from these controls.
+Automatic mode retains the existing waveforms, not a PID/thermal model. Temperature/pressure sensors and communications remain active when disabled.
+
+### Automatic alarm coils
+
+| Coil | Trigger | Setpoint | Continuous delay (seconds) |
+| --- | --- | --- | --- |
+| `C10` Fan Fault | Any fan breaker `C100`-`C107` is open | None | Immediate |
+| `C17` CHW valve deviating | Absolute deviation `HRF148` >= setpoint | `HRF150` | Immediate |
+| `C21` Return-air high | `HRF78` >= setpoint | `HRF153` | `HR152` (int16) |
+| `C22` Return-air low | `HRF78` <= setpoint | `HRF156` | `HR155` (int16) |
+| `C23` Supply-air high | `HRF31` >= setpoint | `HRF159` | `HR158` (int16) |
+| `C24` Supply-air low | `HRF31` <= setpoint | `HRF162` | `HR161` (int16) |
+| `C25` Filter differential pressure high | `HRF35` >= setpoint | `HRF165` | `HR164` (int16) |
+
+Threshold alarms include equality. The condition must stay active for the configured delay (default 30 seconds; zero triggers immediately). Returning to normal clears the alarm and resets its timer immediately, without latching or hysteresis. Changing a live setpoint or delay affects the next simulation update. Timers belong to each device context and reset on configuration apply/import or restart.
+
+These alarms remain active even with fans or the unit disabled. Fan Fault clears only when all eight breakers are closed; a normal fan/unit disable alone does not cause a fault. Smoke, leak, and supervisor communication-loss coils remain manually controlled because no threshold sources are mapped. Valve deviation retains its existing simulated reading (normally zero); the simulator does not introduce actuator failures.
+
+The filter alarm delay `HR164` is now writable rather than overwritten by automation. Negative delays or non-finite readings/setpoints/delays log an error and force the affected alarm on until valid values return.
 
 ### Individual fan breakers in Ignition
 
@@ -78,7 +98,7 @@ Replace `Trainer` with your Ignition connection name and `4` with the CRAH's uni
 
 - **True / On / breaker closed:** the fan follows its auto/manual command if the unit and fans are enabled.
 - **False / Off / breaker open:** only that fan's speed feedback and power become zero.
-- Total fan power follows the remaining running fans. The Fan Fault alarm is unchanged.
+- Total fan power follows the remaining running fans. Opening any breaker activates Fan Fault (`C10`).
 - Changes take effect on the next simulation update (every 0.5 seconds), plus Ignition's polling delay.
 
 All breakers default to **on**. Live writes remain until another write, configuration apply/import, or simulator restart; applies/restarts restore configured initial states. These switches do not model coast-down or temperature effects.

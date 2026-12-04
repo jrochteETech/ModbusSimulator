@@ -151,6 +151,10 @@
           <label>Register data type<select id="registerDataType"><option value="float32">Float32</option><option value="int16">Signed 16-bit integer</option><option value="uint16">Unsigned 16-bit integer</option><option value="uint32">Unsigned 32-bit integer</option></select></label>
         </div>
         <div id="initialFields"><label id="initialLabel">Initial value<input id="initialValue"></label></div>
+        <div id="coilAutomationFields" hidden>
+          <label>Alarm automation (JSON, blank for manual control)<textarea id="coilAutomation" spellcheck="false"></textarea></label>
+          <small>Automated coils are recalculated each update. Use threshold_alarm with value_register, setpoint_register, optional delay_register (seconds), low and absolute; or any_coil_off with a coils address list.</small>
+        </div>
         <div id="automationFields">
           <div class="modal-grid">
             <label>Automation type<select id="automationType"><option value="sine">Sine wave</option><option value="linear">Linear ramp</option><option value="dew_point_fahrenheit">Dew point (°F)</option><option value="coil_gated">Coil-controlled source</option><option value="sum">Sum of sources</option><option value="manual_override">Auto/manual override</option></select></label>
@@ -309,6 +313,8 @@
       document.getElementById('registerDataType').value = existing?.data_type || 'float32';
       document.getElementById('initialFields').hidden = group.automation;
       document.getElementById('automationFields').hidden = !group.automation;
+      document.getElementById('coilAutomationFields').hidden = !group.boolean;
+      document.getElementById('coilAutomation').value = existing?.automation && group.boolean ? JSON.stringify(existing.automation, null, 2) : '';
       document.getElementById('initialLabel').firstChild.textContent = group.boolean ? 'Initial state' : 'Initial value';
       const initial = document.getElementById('initialValue');
       initial.type = group.boolean ? 'checkbox' : 'number';
@@ -350,6 +356,7 @@
         if (!group.boolean && dataType !== 'float32') point.data_type = dataType;
         if (group.automation) point.automation = { type: document.getElementById('automationType').value, ...JSON.parse(document.getElementById('automationSettings').value) };
         else point.initial_value = group.boolean ? document.getElementById('initialValue').checked : Number(document.getElementById('initialValue').value);
+        if (group.boolean && document.getElementById('coilAutomation').value.trim()) point.automation = JSON.parse(document.getElementById('coilAutomation').value);
         const points = config.devices[selectedIndex][activeGroup];
         if (editingPoint === null) points.push(point); else points[editingPoint] = point;
         setDirty(); dialog.close(); render();

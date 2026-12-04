@@ -61,7 +61,10 @@ def equipment_to_dict(equipment: Equipment) -> dict[str, Any]:
         "zero_based": equipment.zero_based,
         "reverse_word_order": equipment.reverse_word_order,
         "coils": [
-            {"address": item.address, "name": item.name, "initial_value": item.initial_value}
+            {
+                "address": item.address, "name": item.name, "initial_value": item.initial_value,
+                **({"automation": automation_to_dict(item.automation)} if item.automation is not None else {}),
+            }
             for item in equipment.coils
         ],
         "writable_holding_registers": [
@@ -96,7 +99,13 @@ def equipment_from_dict(data: dict[str, Any]) -> Equipment:
         unit_id=int(data["unit_id"]),
         zero_based=bool(data.get("zero_based", False)),
         reverse_word_order=bool(data.get("reverse_word_order", False)),
-        coils=[Coil(int(item["address"]), str(item["name"]), bool(item.get("initial_value", False))) for item in data.get("coils", [])],
+        coils=[
+            Coil(
+                int(item["address"]), str(item["name"]), bool(item.get("initial_value", False)),
+                automation=automation_from_dict(item["automation"]) if "automation" in item else None,
+            )
+            for item in data.get("coils", [])
+        ],
         writable_holding_registers=[
             WritableRegister(
                 int(item["address"]), str(item["name"]), float(item.get("initial_value", 0)),
@@ -200,6 +209,9 @@ def document_from_csv(content: str) -> dict[str, Any]:
                 point["data_type"] = row["data_type"]
             if point_type == "coils":
                 point["initial_value"] = _csv_bool(row["initial_value"])
+                if row["automation_type"]:
+                    settings = json.loads(row["automation_settings"] or "{}")
+                    point["automation"] = {"type": row["automation_type"], **settings}
             elif point_type == "writable_holding_registers":
                 point["initial_value"] = float(row["initial_value"])
             else:
@@ -238,6 +250,9 @@ def validate_equipment(devices: list[Equipment]) -> None:
             [*device.writable_holding_registers, *device.holding_registers],
         )
         _validate_points(device, "input registers", device.input_registers)
+        for coil in device.coils:
+            if coil.automation is not None:
+                _validate_coil_automation(device, coil)
         for register in device.writable_holding_registers:
             label = f"{device.name}: {register.name}"
             try:
@@ -256,6 +271,37 @@ def validate_equipment(devices: list[Equipment]) -> None:
                 {point.address for point in device.writable_holding_registers if point.data_type == "float32"},
             )
             _validate_integer_automation(register, label)
+
+
+def _validate_coil_automation(device: Equipment, coil: Coil) -> None:
+    if coil.automation is None:
+        return
+    kind, settings = coil.automation
+    label = f"{device.name}: {coil.name}"
+    if kind == "any_coil_off":
+        addresses = settings.get("coils")
+        manual_coils = {point.address for point in device.coils if point.automation is None}
+        if not isinstance(addresses, list) or not addresses or any(
+            isinstance(address, bool) or not isinstance(address, int) or address not in manual_coils
+            for address in addresses
+        ):
+            raise ValueError(f"{label}: coils must be a non-empty list of manually controlled coil addresses")
+    elif kind == "threshold_alarm":
+        registers = {
+            register.address
+            for register in [*device.writable_holding_registers, *device.holding_registers]
+        }
+        for key in ("value_register", "setpoint_register", "delay_register"):
+            if key == "delay_register" and key not in settings:
+                continue
+            address = settings.get(key)
+            if isinstance(address, bool) or not isinstance(address, int) or address not in registers:
+                raise ValueError(f"{label}: {key} must reference a configured holding register")
+        for key in ("low", "absolute"):
+            if key in settings and not isinstance(settings[key], bool):
+                raise ValueError(f"{label}: {key} must be a boolean")
+    else:
+        raise ValueError(f"{label}: unsupported coil automation type {kind!r}")
 
 
 def _validate_points(

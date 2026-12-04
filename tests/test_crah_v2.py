@@ -1,3 +1,4 @@
+from dataclasses import replace
 import struct
 import unittest
 
@@ -79,6 +80,7 @@ class CrahV2Tests(unittest.TestCase):
         slave.setValues(3, 41, list(float_to_registers(60.5)))
         slave.setValues(3, 47, [123])
         device.update(slave, 15)
+        self.assertFalse(slave.getValues(1, 10, 1)[0])
         self.assertNotAlmostEqual(read_float(slave, 31), 56.0)
         self.assertAlmostEqual(read_float(slave, 41), 60.5)
         self.assertEqual(slave.getValues(3, 47, 1), [123])
@@ -134,7 +136,7 @@ class CrahV2Tests(unittest.TestCase):
                     self.assertAlmostEqual(
                         read_float(slave, 146), sum(powers) - powers[fan], places=4
                     )
-                    self.assertFalse(slave.getValues(1, 10, 1)[0])
+                    self.assertTrue(slave.getValues(1, 10, 1)[0])
                     self.assertEqual(other_slave.getValues(3, feedback, 1)[0], speeds[fan])
                     slave.setValues(5, 100 + fan, [True])
                     device.update(slave, 15)
@@ -206,7 +208,7 @@ class CrahV2Tests(unittest.TestCase):
         self.assertAlmostEqual(read_float(slave, 55), 30)
         self.assertAlmostEqual(read_float(slave, 72), 50)
         self.assertFalse(slave.getValues(1, 100, 1)[0])
-        self.assertFalse(slave.getValues(1, 10, 1)[0])
+        self.assertTrue(slave.getValues(1, 10, 1)[0])
 
         slave.setValues(5, 8, [True])
         device.update(slave, 15)
@@ -280,6 +282,144 @@ class CrahV2Tests(unittest.TestCase):
                 **changes,
             }
             with self.subTest(changes=changes), self.assertRaises(ValueError):
+                equipment_from_document(document)
+
+    def test_threshold_alarms_include_equality_delay_and_auto_clear(self) -> None:
+        cases = (
+            (21, 78, 153, 152, 75.0, False),
+            (22, 78, 156, 155, 75.0, True),
+            (23, 31, 159, 158, 56.0, False),
+            (24, 31, 162, 161, 56.0, True),
+            (25, 35, 165, 164, 0.25, False),
+            (17, 148, 150, None, -10.0, False),
+        )
+        for coil, reading, setpoint, delay, value, low in cases:
+            with self.subTest(coil=coil):
+                original = CRAH_UNITS[0]
+                device = replace(original, holding_registers=[
+                    replace(register, automation=sine(0, 60, value))
+                    if register.address == reading else register
+                    for register in original.holding_registers
+                ])
+                document = document_from_equipment([device])
+                device = equipment_from_document(document_from_csv(document_to_csv(document)))[0]
+                slave = device.make_context()
+                slave.setValues(16, setpoint, list(float_to_registers(abs(value))))
+                if delay is not None:
+                    slave.setValues(6, delay, [2])
+                device.update(slave, 10)
+                self.assertEqual(bool(slave.getValues(1, coil, 1)[0]), delay is None)
+                device.update(slave, 11.5)
+                self.assertEqual(bool(slave.getValues(1, coil, 1)[0]), delay is None)
+                device.update(slave, 12)
+                self.assertTrue(slave.getValues(1, coil, 1)[0])
+                normal_setpoint = abs(value) - 1 if low else abs(value) + 1
+                slave.setValues(16, setpoint, list(float_to_registers(normal_setpoint)))
+                device.update(slave, 12.5)
+                self.assertFalse(slave.getValues(1, coil, 1)[0])
+                slave.setValues(16, setpoint, list(float_to_registers(abs(value))))
+                device.update(slave, 13)
+                self.assertEqual(bool(slave.getValues(1, coil, 1)[0]), delay is None)
+                device.update(slave, 15)
+                self.assertTrue(slave.getValues(1, coil, 1)[0])
+
+    def test_fan_fault_tracks_all_breakers_while_disabled_and_cannot_be_forced_off(self) -> None:
+        device = CRAH_UNITS[0]
+        slave = device.make_context()
+        slave.setValues(5, 8, [False])
+        slave.setValues(5, 0, [False])
+        slave.setValues(5, 100, [False])
+        slave.setValues(5, 107, [False])
+        slave.setValues(5, 9, [True])
+        device.update(slave, 0)
+        self.assertTrue(slave.getValues(1, 10, 1)[0])
+        slave.setValues(5, 100, [True])
+        slave.setValues(5, 10, [False])
+        device.update(slave, 0.5)
+        self.assertTrue(slave.getValues(1, 10, 1)[0])
+        slave.setValues(5, 107, [True])
+        device.update(slave, 1)
+        self.assertFalse(slave.getValues(1, 10, 1)[0])
+        self.assertTrue(slave.getValues(1, 9, 1)[0])
+
+    def test_alarm_timers_reset_when_normal_and_are_isolated_per_context(self) -> None:
+        device = CRAH_UNITS[0]
+        slave = device.make_context()
+        other = device.make_context()
+        slave.setValues(16, 153, list(float_to_registers(70)))
+        slave.setValues(6, 152, [2])
+        slave.setValues(5, 8, [False])
+        device.update(slave, 0)
+        device.update(slave, 1)
+        self.assertFalse(slave.getValues(1, 21, 1)[0])
+        slave.setValues(16, 153, list(float_to_registers(90)))
+        device.update(slave, 1.5)
+        slave.setValues(16, 153, list(float_to_registers(70)))
+        device.update(slave, 2)
+        device.update(slave, 3.5)
+        self.assertFalse(slave.getValues(1, 21, 1)[0])
+        device.update(slave, 4)
+        device.update(other, 4)
+        self.assertTrue(slave.getValues(1, 21, 1)[0])
+        self.assertFalse(other.getValues(1, 21, 1)[0])
+        device.update(slave, 0)
+        self.assertFalse(slave.getValues(1, 21, 1)[0])
+        slave.setValues(6, 152, [0])
+        device.update(slave, 0)
+        self.assertTrue(slave.getValues(1, 21, 1)[0])
+        fresh = device.make_context()
+        fresh.setValues(16, 153, list(float_to_registers(70)))
+        device.update(fresh, 100)
+        self.assertFalse(fresh.getValues(1, 21, 1)[0])
+
+    def test_alarm_reads_respect_address_base_and_word_order(self) -> None:
+        document = {
+            "version": 1,
+            "devices": [{
+                "name": "Alarm test", "unit_id": 1, "reverse_word_order": True,
+                "coils": [{"address": 1, "name": "High", "automation": {
+                    "type": "threshold_alarm", "value_register": 1, "setpoint_register": 3,
+                    "delay_register": 5,
+                }}],
+                "writable_holding_registers": [
+                    {"address": 1, "name": "Reading", "initial_value": 5.5},
+                    {"address": 3, "name": "Setpoint", "initial_value": 5.5},
+                    {"address": 5, "name": "Delay", "initial_value": 0, "data_type": "int16"},
+                ],
+            }],
+        }
+        device = equipment_from_document(document)[0]
+        slave = device.make_context()
+        device.update(slave, 0)
+        self.assertTrue(slave.getValues(1, 0, 1)[0])
+        slave.setValues(16, 2, list(float_to_registers(6))[::-1])
+        device.update(slave, 1)
+        self.assertFalse(slave.getValues(1, 0, 1)[0])
+        slave.setValues(16, 2, list(float_to_registers(float("nan")))[::-1])
+        with self.assertLogs("equipment", level="ERROR"):
+            device.update(slave, 2)
+        self.assertTrue(slave.getValues(1, 0, 1)[0])
+        slave.setValues(16, 2, list(float_to_registers(6))[::-1])
+        slave.setValues(6, 4, [0xFFFF])
+        with self.assertLogs("equipment", level="ERROR"):
+            device.update(slave, 3)
+        self.assertTrue(slave.getValues(1, 0, 1)[0])
+
+    def test_invalid_coil_automation_is_rejected(self) -> None:
+        for automation in (
+            {"type": "any_coil_off", "coils": []},
+            {"type": "any_coil_off", "coils": [99]},
+            {"type": "any_coil_off", "coils": [10]},
+            {"type": "any_coil_off", "coils": [True]},
+            {"type": "threshold_alarm", "value_register": 32, "setpoint_register": 153},
+            {"type": "threshold_alarm", "value_register": 78, "setpoint_register": 154},
+            {"type": "threshold_alarm", "value_register": 78, "setpoint_register": 153, "delay_register": 154},
+            {"type": "threshold_alarm", "value_register": 78, "setpoint_register": 153, "low": "false"},
+            {"type": "sine", "amplitude": 0, "period": 60, "offset": 1},
+        ):
+            document = document_from_equipment([CRAH_UNITS[0]])
+            document["devices"][0]["coils"][4]["automation"] = automation
+            with self.subTest(automation=automation), self.assertRaises(ValueError):
                 equipment_from_document(document)
 
     def test_invalid_breaker_automation_is_rejected(self) -> None:

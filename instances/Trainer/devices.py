@@ -10,6 +10,7 @@ from equipment import (
 	manual_override,
 	sine,
 	sum_automation,
+	threshold_alarm,
 )
 
 
@@ -82,19 +83,19 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			Coil(7, "Fan/SF_Auto_Mode", True),
 			Coil(8, "System/Unit_En_Cmd", True),
 			Coil(9, "Alarms/Smoke_Alm"),
-			Coil(10, "Alarms/Fan_Flt"),
+			Coil(10, "Alarms/Fan_Flt", automation=("any_coil_off", {"coils": list(fan_breaker_addresses)})),
 			Coil(11, "Alarms/Drain_Pan_Lk_Detect"),
 			Coil(15, "Alarms/Supervisor_Comm_Loss"),
 			Coil(16, "CHW/CHWV_Is_ePIV", True),
-			Coil(17, "Alarms/CHWV_Deviating"),
+			Coil(17, "Alarms/CHWV_Deviating", automation=threshold_alarm(148, 150, absolute=True)),
 			Coil(18, "Fan/PID/SF_PID_ManMode"),
 			Coil(19, "System/Has_LeakDetector", True),
 			Coil(20, "System/Has_SmokeDetector", True),
-			Coil(21, "Alarms/RAT_Temp_Hi_Alm"),
-			Coil(22, "Alarms/RAT_Temp_Lo_Alm"),
-			Coil(23, "Alarms/SAT_Temp_Hi_Alm"),
-			Coil(24, "Alarms/SAT_Temp_Lo_Alm"),
-			Coil(25, "Alarms/Filter_DP_Hi_Alm"),
+			Coil(21, "Alarms/RAT_Temp_Hi_Alm", automation=threshold_alarm(78, 153, 152)),
+			Coil(22, "Alarms/RAT_Temp_Lo_Alm", automation=threshold_alarm(78, 156, 155, low=True)),
+			Coil(23, "Alarms/SAT_Temp_Hi_Alm", automation=threshold_alarm(31, 159, 158)),
+			Coil(24, "Alarms/SAT_Temp_Lo_Alm", automation=threshold_alarm(31, 162, 161, low=True)),
+			Coil(25, "Alarms/Filter_DP_Hi_Alm", automation=threshold_alarm(35, 165, 164)),
 			*[
 				Coil(address, f"Fan/Fan_{fan:02d}/Breaker_On", True)
 				for fan, address in enumerate(fan_breaker_addresses, start=1)
@@ -133,6 +134,7 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			WritableRegister(159, "Supply_Air/SAT_Hi_SP", 75.0),
 			WritableRegister(161, "Supply_Air/SAT_Lo_Dly", 30, data_type="int16"),
 			WritableRegister(162, "Supply_Air/SAT_Lo_SP", 45.0),
+			WritableRegister(164, "System/Filter_DP_Hi_Alm_Dly", 30, data_type="int16"),
 			WritableRegister(165, "System/Filter_DP_Hi_Alm_SP", 1.0),
 			WritableRegister(169, "CHW/CHWV_Max_Flow", 100.0),
 		],
@@ -155,7 +157,6 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			],
 			Register(146, "Fan/Fan_Total_Pwr", sum_automation(fan_powers)),
 			Register(148, "CHW/CHWV_Deviation", sine(0.0, 60.0, 0.0)),
-			Register(164, "System/Filter_DP_Hi_Alm_Dly", sine(0.0, 60.0, 30.0), data_type="int16"),
 			Register(167, "System/Delta_T", sine(0.5, temperature_period, 19.0)),
 		],
 	)

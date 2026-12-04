@@ -36,6 +36,22 @@ def sum_automation(terms: list[Automation]) -> Automation:
     return "sum", {"terms": terms}
 
 
+def threshold_alarm(
+    value_register: int,
+    setpoint_register: int,
+    delay_register: int | None = None,
+    low: bool = False,
+    absolute: bool = False,
+) -> Automation:
+    return "threshold_alarm", {
+        "value_register": value_register,
+        "setpoint_register": setpoint_register,
+        "low": low,
+        "absolute": absolute,
+        **({"delay_register": delay_register} if delay_register is not None else {}),
+    }
+
+
 def manual_override(
     auto_coil: int,
     manual_register: int,
@@ -154,6 +170,20 @@ class Coil:
     address: int
     name: str
     initial_value: bool = False
+    automation: Automation | None = None
+
+
+class EquipmentContext(ModbusSlaveContext):
+    def __init__(self, datastore_size: int) -> None:
+        super().__init__(
+            co=ModbusSequentialDataBlock(0, [0] * datastore_size),
+            di=ModbusSequentialDataBlock(0, [0] * datastore_size),
+            hr=ModbusSequentialDataBlock(0, [0] * datastore_size),
+            ir=ModbusSequentialDataBlock(0, [0] * datastore_size),
+            zero_mode=True,
+        )
+        self.alarm_started: dict[int, float] = {}
+        self.alarm_elapsed: float | None = None
 
 
 @dataclass(frozen=True)
@@ -168,14 +198,8 @@ class Equipment:
     input_registers: list[Register] = field(default_factory=list)
     datastore_size: int = 65536
 
-    def make_context(self) -> ModbusSlaveContext:
-        context = ModbusSlaveContext(
-            co=ModbusSequentialDataBlock(0, [0] * self.datastore_size),
-            di=ModbusSequentialDataBlock(0, [0] * self.datastore_size),
-            hr=ModbusSequentialDataBlock(0, [0] * self.datastore_size),
-            ir=ModbusSequentialDataBlock(0, [0] * self.datastore_size),
-            zero_mode=True,
-        )
+    def make_context(self) -> EquipmentContext:
+        context = EquipmentContext(self.datastore_size)
         for coil in self.coils:
             context.setValues(1, self.protocol_address(coil.address), [coil.initial_value])
         for register in self.writable_holding_registers:
@@ -192,7 +216,7 @@ class Equipment:
             raise ValueError(f"{self.name} addresses must start at {base}")
         return address
 
-    def update(self, slave: ModbusSlaveContext, elapsed: float) -> None:
+    def update(self, slave: EquipmentContext, elapsed: float) -> None:
         coils = {
             coil.address: bool(slave.getValues(1, self.protocol_address(coil.address), 1)[0])
             for coil in self.coils
@@ -201,12 +225,64 @@ class Equipment:
         for register in self.writable_holding_registers:
             if register.data_type != "float32":
                 continue
-            values = slave.getValues(3, self.protocol_address(register.address), 2)
-            if self.reverse_word_order:
-                values = values[::-1]
-            holding_values[register.address] = struct.unpack(">f", struct.pack(">HH", *values))[0]
+            holding_values[register.address] = self._holding_value(slave, register)
         self._update_registers(slave, 3, self.holding_registers, elapsed, coils, holding_values)
         self._update_registers(slave, 4, self.input_registers, elapsed, coils, holding_values)
+        self._update_alarms(slave, elapsed, coils)
+
+    def _holding_value(
+        self, slave: ModbusSlaveContext, register: Register | WritableRegister
+    ) -> float:
+        values = slave.getValues(
+            3, self.protocol_address(register.address), register_width(register.data_type)
+        )
+        if self.reverse_word_order:
+            values = values[::-1]
+        formats = {"float32": ">f", "int16": ">h", "uint16": ">H", "uint32": ">I"}
+        packed = struct.pack(">" + "H" * len(values), *values)
+        return struct.unpack(formats[register.data_type], packed)[0]
+
+    def _update_alarms(
+        self, slave: EquipmentContext, elapsed: float, coils: dict[int, bool]
+    ) -> None:
+        if slave.alarm_elapsed is not None and elapsed < slave.alarm_elapsed:
+            slave.alarm_started.clear()
+        slave.alarm_elapsed = elapsed
+        registers = {
+            register.address: register
+            for register in [*self.writable_holding_registers, *self.holding_registers]
+        }
+        for coil in self.coils:
+            if coil.automation is None:
+                continue
+            kind, settings = coil.automation
+            delay = 0.0
+            if kind == "any_coil_off":
+                condition = any(not coils[address] for address in settings["coils"])
+            elif kind == "threshold_alarm":
+                value = self._holding_value(slave, registers[settings["value_register"]])
+                setpoint = self._holding_value(slave, registers[settings["setpoint_register"]])
+                if settings.get("absolute", False):
+                    value = abs(value)
+                if "delay_register" in settings:
+                    delay = self._holding_value(slave, registers[settings["delay_register"]])
+                if not all(math.isfinite(number) for number in (value, setpoint, delay)) or delay < 0:
+                    logging.getLogger(__name__).error(
+                        "%s: invalid alarm reading, setpoint, or delay for %s; forcing alarm on",
+                        self.name, coil.name,
+                    )
+                    condition, delay = True, 0.0
+                else:
+                    condition = value <= setpoint if settings.get("low", False) else value >= setpoint
+            else:
+                raise ValueError(f"Unsupported coil automation type: {kind}")
+            if condition:
+                started = slave.alarm_started.setdefault(coil.address, elapsed)
+                active = elapsed - started >= delay
+            else:
+                slave.alarm_started.pop(coil.address, None)
+                active = False
+            slave.setValues(1, self.protocol_address(coil.address), [active])
 
     def _update_registers(
         self,
