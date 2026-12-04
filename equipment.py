@@ -14,6 +14,22 @@ INTEGER_REGISTER_LIMITS = {
     "uint16": (0, 65535),
     "uint32": (0, 4294967295),
 }
+CHW_INPUT_REGISTERS = {
+    "cycle": (39, "float32"),
+    "setpoint": (41, "float32"),
+    "kp": (45, "float32"),
+    "ti": (47, "int16"),
+    "td": (48, "int16"),
+    "low": (49, "float32"),
+    "high": (51, "float32"),
+    "manual": (55, "float32"),
+    "startup": (124, "float32"),
+    "max_flow": (169, "float32"),
+}
+CHW_OUTPUT_ADDRESSES = {
+    "command": 0, "temperature": 31, "feedback": 37,
+    "flow_percent": 126, "flow": 128, "deviation": 148, "delta_t": 167,
+}
 
 
 def sine(amplitude: float, period: float, offset: float) -> Automation:
@@ -30,6 +46,10 @@ def dew_point_fahrenheit(temperature: Automation, humidity: Automation) -> Autom
 
 def coil_gated(coil: int, source: Automation) -> Automation:
     return "coil_gated", {"coil": coil, "source": source}
+
+
+def crah_chw(output: str) -> Automation:
+    return "crah_chw", {"output": output}
 
 
 def sum_automation(terms: list[Automation]) -> Automation:
@@ -173,6 +193,96 @@ class Coil:
     automation: Automation | None = None
 
 
+@dataclass
+class ChwLoop:
+    temperature: float
+    command: float = 0.0
+    feedback: float = 0.0
+    integral: float = 0.0
+    last_elapsed: float | None = None
+    last_pid_elapsed: float | None = None
+    previous_temperature: float = 0.0
+    was_enabled: bool = False
+    was_automatic: bool = False
+
+    def stop(self, elapsed: float) -> None:
+        self.command = self.feedback = self.integral = 0.0
+        self.last_elapsed = elapsed
+        self.last_pid_elapsed = None
+        self.was_enabled = self.was_automatic = False
+
+    def step(
+        self, values: dict[str, float], enabled: bool, automatic: bool, elapsed: float
+    ) -> dict[str, float]:
+        required = ["return_temperature", "max_flow"]
+        if enabled:
+            required += ["cycle", "setpoint", "kp", "ti", "td", "low", "high", "startup"] if automatic else ["manual"]
+        if any(not math.isfinite(values[key]) for key in required):
+            raise ValueError("CHW loop inputs must be finite")
+        if values["max_flow"] < 0:
+            raise ValueError("CHW maximum flow must be non-negative")
+        if enabled and automatic and (
+            values["cycle"] <= 0 or min(values["kp"], values["ti"], values["td"]) < 0
+            or not 0 <= values["low"] <= values["high"] <= 100
+            or not 0 <= values["startup"] <= 100
+        ):
+            raise ValueError("CHW PID requires positive cycle time, non-negative tuning, and valid 0-100% limits/startup")
+
+        dt = 0.0 if self.last_elapsed is None else max(0.0, elapsed - self.last_elapsed)
+        if not enabled:
+            self.stop(elapsed)
+        else:
+            if not self.was_enabled:
+                self.command = (
+                    max(values["low"], min(values["high"], values["startup"]))
+                    if automatic else max(0.0, min(100.0, values["manual"]))
+                )
+                self.feedback = self.command
+            else:
+                self.feedback += (self.command - self.feedback) * -math.expm1(-dt / 3.0)
+
+        flow = self.feedback * values["max_flow"] / 100.0
+        equilibrium = values["return_temperature"] - 35.0 * min(flow / 100.0, 1.0)
+        self.temperature += (equilibrium - self.temperature) * -math.expm1(-dt / 20.0)
+        if enabled:
+            error = self.temperature - values["setpoint"]
+            proportional = values["kp"] * error
+            if not automatic:
+                self.command = max(0.0, min(100.0, values["manual"]))
+                self.last_pid_elapsed = None
+            elif not self.was_enabled or not self.was_automatic:
+                self.command = max(values["low"], min(values["high"], self.command))
+                self.integral = self.command - proportional
+                self.last_pid_elapsed = elapsed
+                self.previous_temperature = self.temperature
+            elif self.last_pid_elapsed is not None and elapsed - self.last_pid_elapsed >= values["cycle"]:
+                period = elapsed - self.last_pid_elapsed
+                derivative = values["kp"] * values["td"] * (
+                    self.temperature - self.previous_temperature
+                ) / period
+                integral = self.integral
+                if values["ti"] > 0:
+                    integral += values["kp"] * error * period / values["ti"]
+                output = proportional + integral + derivative
+                if not math.isfinite(output):
+                    raise ValueError("CHW PID output is not finite")
+                self.command = max(values["low"], min(values["high"], output))
+                # Back-calculation prevents windup; derivative uses PV to avoid setpoint kick.
+                self.integral = self.command - proportional - derivative
+                self.last_pid_elapsed = elapsed
+                self.previous_temperature = self.temperature
+            if automatic:
+                self.command = max(values["low"], min(values["high"], self.command))
+            self.was_enabled, self.was_automatic = True, automatic
+            self.last_elapsed = elapsed
+        return {
+            "command": self.command, "temperature": self.temperature,
+            "feedback": self.feedback, "flow_percent": self.feedback, "flow": flow,
+            "deviation": self.command - self.feedback,
+            "delta_t": values["return_temperature"] - self.temperature,
+        }
+
+
 class EquipmentContext(ModbusSlaveContext):
     def __init__(self, datastore_size: int) -> None:
         super().__init__(
@@ -184,6 +294,7 @@ class EquipmentContext(ModbusSlaveContext):
         )
         self.alarm_started: dict[int, float] = {}
         self.alarm_elapsed: float | None = None
+        self.chw_loop: ChwLoop | None = None
 
 
 @dataclass(frozen=True)
@@ -228,7 +339,43 @@ class Equipment:
             holding_values[register.address] = self._holding_value(slave, register)
         self._update_registers(slave, 3, self.holding_registers, elapsed, coils, holding_values)
         self._update_registers(slave, 4, self.input_registers, elapsed, coils, holding_values)
+        self._update_chw(slave, elapsed, coils)
         self._update_alarms(slave, elapsed, coils)
+
+    def _update_chw(
+        self, slave: EquipmentContext, elapsed: float, coils: dict[int, bool]
+    ) -> None:
+        outputs = [register for register in self.holding_registers if register.automation[0] == "crah_chw"]
+        if not outputs:
+            return
+        writable = {register.address: register for register in self.writable_holding_registers}
+        if slave.chw_loop is None or (
+            slave.chw_loop.last_elapsed is not None and elapsed < slave.chw_loop.last_elapsed
+        ):
+            slave.chw_loop = ChwLoop(temperature=writable[41].initial_value)
+        loop = slave.chw_loop
+        values = {
+            key: self._holding_value(slave, writable[address])
+            for key, (address, _) in CHW_INPUT_REGISTERS.items()
+        }
+        return_register = next(register for register in self.holding_registers if register.address == 78)
+        values["return_temperature"] = self._holding_value(slave, return_register)
+        try:
+            readings = loop.step(values, coils[8], coils[1], elapsed)
+        except ValueError as error:
+            logging.getLogger(__name__).error("%s: %s; closing CHW valve", self.name, error)
+            loop.stop(elapsed)
+            readings = {
+                "command": 0.0, "feedback": 0.0, "flow_percent": 0.0, "flow": 0.0,
+                "temperature": loop.temperature, "deviation": 0.0,
+                "delta_t": values["return_temperature"] - loop.temperature
+                if math.isfinite(values["return_temperature"]) else 0.0,
+            }
+        for register in outputs:
+            words = register_to_values(readings[register.automation[1]["output"]], register.data_type)
+            if self.reverse_word_order:
+                words = words[::-1]
+            slave.setValues(3, self.protocol_address(register.address), list(words))
 
     def _holding_value(
         self, slave: ModbusSlaveContext, register: Register | WritableRegister
@@ -294,6 +441,8 @@ class Equipment:
         holding_values: dict[int, float],
     ) -> None:
         for register in registers:
+            if register.automation[0] == "crah_chw":
+                continue
             values = register_to_values(
                 automation_value(register.automation, elapsed, coils, holding_values), register.data_type
             )

@@ -9,6 +9,8 @@ from typing import Any
 
 from equipment import (
     INTEGER_REGISTER_LIMITS,
+    CHW_INPUT_REGISTERS,
+    CHW_OUTPUT_ADDRESSES,
     Coil,
     Equipment,
     Register,
@@ -266,11 +268,39 @@ def validate_equipment(devices: list[Equipment]) -> None:
                 raise ValueError(f"{label}: {error}") from error
         for register in [*device.holding_registers, *device.input_registers]:
             label = f"{device.name}: {register.name}"
+            if register.automation[0] == "crah_chw":
+                _validate_chw_output(device, register)
+                continue
             _validate_automation(
                 register.automation, label, {coil.address for coil in device.coils},
                 {point.address for point in device.writable_holding_registers if point.data_type == "float32"},
             )
             _validate_integer_automation(register, label)
+
+
+def _validate_chw_output(device: Equipment, register: Register) -> None:
+    label = f"{device.name}: {register.name}"
+    output = register.automation[1].get("output")
+    if not isinstance(output, str) or output not in CHW_OUTPUT_ADDRESSES:
+        raise ValueError(f"{label}: unknown CRAH CHW output {output!r}")
+    if (
+        not device.zero_based or register not in device.holding_registers
+        or register.address != CHW_OUTPUT_ADDRESSES[output] or register.data_type != "float32"
+    ):
+        raise ValueError(f"{label}: CRAH CHW outputs require the zero-based CRAH float32 holding map")
+    writable = {point.address: point for point in device.writable_holding_registers}
+    for address, data_type in CHW_INPUT_REGISTERS.values():
+        if address not in writable or writable[address].data_type != data_type:
+            raise ValueError(f"{label}: CRAH CHW requires writable {data_type} at {address}")
+    return_temperature = next((point for point in device.holding_registers if point.address == 78), None)
+    if (
+        return_temperature is None or return_temperature.data_type != "float32"
+        or return_temperature.automation[0] == "crah_chw"
+    ):
+        raise ValueError(f"{label}: CRAH CHW requires an independent return-air temperature at 78")
+    manual_coils = {coil.address for coil in device.coils if coil.automation is None}
+    if not {1, 8} <= manual_coils:
+        raise ValueError(f"{label}: CRAH CHW requires manual auto/enable coils 1 and 8")
 
 
 def _validate_coil_automation(device: Equipment, coil: Coil) -> None:

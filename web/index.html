@@ -157,9 +157,10 @@
         </div>
         <div id="automationFields">
           <div class="modal-grid">
-            <label>Automation type<select id="automationType"><option value="sine">Sine wave</option><option value="linear">Linear ramp</option><option value="dew_point_fahrenheit">Dew point (°F)</option><option value="coil_gated">Coil-controlled source</option><option value="sum">Sum of sources</option><option value="manual_override">Auto/manual override</option></select></label>
+            <label>Automation type<select id="automationType"><option value="sine">Sine wave</option><option value="linear">Linear ramp</option><option value="dew_point_fahrenheit">Dew point (°F)</option><option value="coil_gated">Coil-controlled source</option><option value="sum">Sum of sources</option><option value="manual_override">Auto/manual override</option><option value="crah_chw">CRAH CHW PID/plant output</option></select></label>
           </div>
           <small>Integer registers support sine and linear sources, including coil controls, manual overrides, and sums. Manual overrides read writable float32 commands (0-100%). Addresses use the device's configured address base.</small>
+          <small>CRAH CHW outputs require the standard zero-based CRAH float32 map. Output names: command, temperature, feedback, flow_percent, flow, deviation, delta_t. Tune the live PID through its writable registers.</small>
           <label>Automation settings (JSON)<textarea id="automationSettings" spellcheck="false"></textarea></label>
         </div>
       </div>
@@ -332,6 +333,7 @@
       if (type === 'dew_point_fahrenheit') return { type, temperature: { type: 'sine', amplitude: 5, period: 120, offset: 70 }, humidity: { type: 'sine', amplitude: 10, period: 120, offset: 50 } };
       if (type === 'coil_gated') return { type, coil: config.devices[selectedIndex].coils[0]?.address ?? (config.devices[selectedIndex].zero_based ? 0 : 1), source: defaultAutomation('sine') };
       if (type === 'sum') return { type, terms: [defaultAutomation('sine')] };
+      if (type === 'crah_chw') return { type, output: 'command' };
       if (type === 'manual_override') return { type, auto_coil: config.devices[selectedIndex].coils[0]?.address ?? (config.devices[selectedIndex].zero_based ? 0 : 1), manual_register: config.devices[selectedIndex].writable_holding_registers.find(point => (point.data_type || 'float32') === 'float32')?.address ?? (config.devices[selectedIndex].zero_based ? 0 : 1), manual_scale: 1, source: defaultAutomation('sine') };
       return { type, amplitude: 1, period: 60, offset: 0 };
     }

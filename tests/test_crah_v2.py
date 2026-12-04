@@ -1,4 +1,5 @@
 from dataclasses import replace
+import math
 import struct
 import unittest
 
@@ -9,7 +10,7 @@ from configuration import (
     equipment_from_document,
 )
 from equipment import (
-    Coil, Equipment, Register, WritableRegister, coil_gated, float_to_registers,
+    ChwLoop, Coil, Equipment, Register, WritableRegister, coil_gated, float_to_registers,
     manual_override, sine,
 )
 from instances.Trainer.devices import CRAH_UNITS
@@ -221,7 +222,6 @@ class CrahV2Tests(unittest.TestCase):
             slave = device.make_context()
             device.update(slave, 15)
             auto_command = read_float(slave, 2)
-            auto_valve = read_float(slave, 0)
             for auto, pid_manual in ((False, False), (False, True), (True, True)):
                 for command, percent in ((50, 50), (25, 25), (-10, 0), (120, 100)):
                     with self.subTest(unit=device.unit_id, auto=auto, pid=pid_manual, command=command):
@@ -234,8 +234,9 @@ class CrahV2Tests(unittest.TestCase):
                         self.assertAlmostEqual(read_float(slave, 2), percent)
                         for address in (6, 11, 28, 21, 25, 15, 110, 112):
                             self.assertEqual(slave.getValues(3, address, 1)[0], percent * 18)
-                        for address in (0, 37, 126, 128):
-                            self.assertAlmostEqual(read_float(slave, address), percent)
+                        self.assertAlmostEqual(read_float(slave, 0), percent)
+                        self.assertAlmostEqual(read_float(slave, 126), read_float(slave, 37))
+                        self.assertAlmostEqual(read_float(slave, 128), read_float(slave, 37))
                         self.assertAlmostEqual(read_float(slave, 72), command)
                         self.assertAlmostEqual(
                             read_float(slave, 146),
@@ -251,7 +252,148 @@ class CrahV2Tests(unittest.TestCase):
             slave.setValues(5, 1, [True])
             device.update(slave, 15)
             self.assertAlmostEqual(read_float(slave, 2), auto_command)
-            self.assertAlmostEqual(read_float(slave, 0), auto_valve)
+            self.assertAlmostEqual(read_float(slave, 0), 100.0)
+
+    def test_chw_pid_settles_after_setpoint_and_return_temperature_steps(self) -> None:
+        original = CRAH_UNITS[0]
+        device = replace(original, holding_registers=[
+            replace(register, automation=sine(0, 60, 75))
+            if register.address == 78 else register
+            for register in original.holding_registers
+        ])
+        document = document_from_equipment([device])
+        device = equipment_from_document(document_from_csv(document_to_csv(document)))[0]
+        slave = device.make_context()
+        for tick in range(4801):
+            elapsed = tick / 2
+            if elapsed == 1200:
+                self.assertLess(abs(read_float(slave, 31) - 56), 0.1)
+                slave.setValues(16, 41, list(float_to_registers(60)))
+            if elapsed == 1800:
+                self.assertLess(abs(read_float(slave, 31) - 60), 0.3)
+                device = replace(device, holding_registers=[
+                    replace(register, automation=sine(0, 60, 80))
+                    if register.address == 78 else register
+                    for register in device.holding_registers
+                ])
+            device.update(slave, elapsed)
+            self.assertTrue(0 <= read_float(slave, 0) <= 100)
+        self.assertLess(abs(read_float(slave, 31) - 60), 0.3)
+        self.assertAlmostEqual(read_float(slave, 128), read_float(slave, 37))
+        self.assertAlmostEqual(read_float(slave, 167), 80 - read_float(slave, 31), places=4)
+
+    def test_chw_pid_manual_lag_transfer_limits_and_shutdown(self) -> None:
+        device = replace(CRAH_UNITS[0], reverse_word_order=True)
+        slave = device.make_context()
+
+        def write(address: int, value: float) -> None:
+            slave.setValues(16, address, list(float_to_registers(value))[::-1])
+
+        def read(address: int) -> float:
+            return struct.unpack(">f", struct.pack(">HH", *slave.getValues(3, address, 2)[::-1]))[0]
+
+        device.update(slave, 0)
+        slave.setValues(5, 1, [False])
+        write(55, 80)
+        write(169, 200)
+        device.update(slave, 0.5)
+        self.assertEqual(read(0), 80)
+        self.assertLess(read(37), 80)
+        self.assertTrue(slave.getValues(1, 17, 1)[0])
+        for tick in range(2, 61):
+            device.update(slave, tick / 2)
+        self.assertAlmostEqual(read(37), 80, delta=0.01)
+        self.assertAlmostEqual(read(128), read(126) * 2, places=4)
+        self.assertFalse(slave.getValues(1, 17, 1)[0])
+        slave.setValues(5, 1, [True])
+        device.update(slave, 30)
+        self.assertEqual(read(0), 80)
+        write(51, 40)
+        device.update(slave, 30)
+        self.assertEqual(read(0), 40)
+        slave.setValues(5, 8, [False])
+        device.update(slave, 30.5)
+        for address in (0, 37, 126, 128):
+            self.assertEqual(read(address), 0)
+        self.assertEqual(read(55), 80)
+        self.assertGreater(read(31), 0)
+        slave.setValues(5, 8, [True])
+        write(124, 25)
+        device.update(slave, 31)
+        self.assertEqual(read(0), 25)
+        fresh = device.make_context()
+        device.update(fresh, 100)
+        fresh_command = struct.unpack(">f", struct.pack(">HH", *fresh.getValues(3, 0, 2)[::-1]))[0]
+        self.assertEqual(fresh_command, 20)
+        self.assertEqual(read(0), 25)
+
+    def test_chw_pid_terms_cycle_and_anti_windup(self) -> None:
+        values = dict(
+            return_temperature=75., max_flow=0., cycle=2., setpoint=70.,
+            kp=2., ti=10., td=3., low=0., high=100., startup=20., manual=40.,
+        )
+        loop = ChwLoop(75)
+        self.assertEqual(loop.step(values, True, True, 0)["command"], 20)
+        self.assertEqual(loop.step(values, True, True, 1)["command"], 20)
+        self.assertAlmostEqual(loop.step(values, True, True, 2)["command"], 22)
+        values["setpoint"] = 69
+        self.assertAlmostEqual(loop.step(values, True, True, 4)["command"], 26.4)
+        # With Ti disabled, a setpoint step produces only the proportional change.
+        values["ti"], values["setpoint"] = 0, 68
+        self.assertAlmostEqual(loop.step(values, True, True, 6)["command"], 28.4)
+
+        derivative_loop = ChwLoop(70)
+        values.update(setpoint=70., ti=0., startup=20.)
+        derivative_loop.step(values, True, True, 0)
+        warming = 5 * (1 - math.exp(-2 / 20))
+        expected = 20 + 2 * warming + 2 * 3 * warming / 2
+        self.assertAlmostEqual(derivative_loop.step(values, True, True, 2)["command"], expected)
+
+        values.update(setpoint=-100., ti=10., td=0., cycle=1.)
+        for tick in range(7, 1007):
+            loop.step(values, True, True, tick)
+        self.assertEqual(loop.command, 100)
+        values["setpoint"] = 100
+        self.assertEqual(loop.step(values, True, True, 1007)["command"], 0)
+        self.assertLess(abs(loop.integral), 100)
+
+    def test_chw_pid_invalid_live_tuning_closes_valve_and_recovers(self) -> None:
+        device = CRAH_UNITS[0]
+        for address, value in (
+            (39, 0), (45, -1), (47, -1), (48, -1), (49, 101), (51, 101),
+            (124, -1), (169, -1), (41, float("nan")),
+        ):
+            with self.subTest(address=address):
+                slave = device.make_context()
+                original = next(item for item in device.writable_holding_registers if item.address == address)
+                words = [int(value) & 0xFFFF] if original.data_type == "int16" else list(float_to_registers(value))
+                slave.setValues(16, address, words)
+                with self.assertLogs("equipment", level="ERROR") as logged:
+                    device.update(slave, 0)
+                self.assertIn("closing CHW valve", logged.output[0])
+                for output in (0, 37, 126, 128):
+                    self.assertEqual(read_float(slave, output), 0)
+                restored = [int(original.initial_value)] if original.data_type == "int16" else list(float_to_registers(original.initial_value))
+                slave.setValues(16, address, restored)
+                device.update(slave, 0.5)
+                self.assertEqual(read_float(slave, 0), 20)
+
+    def test_chw_pid_configuration_rejects_missing_inputs_and_wrong_outputs(self) -> None:
+        for change in ("missing_gain", "wrong_type", "wrong_output", "wrong_address"):
+            document = document_from_equipment([CRAH_UNITS[0]])
+            device = document["devices"][0]
+            if change == "missing_gain":
+                device["writable_holding_registers"] = [
+                    point for point in device["writable_holding_registers"] if point["address"] != 45
+                ]
+            elif change == "wrong_type":
+                device["holding_registers"][0]["data_type"] = "uint16"
+            elif change == "wrong_output":
+                device["holding_registers"][0]["automation"]["output"] = "unknown"
+            else:
+                device["holding_registers"][0]["address"] = 200
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                equipment_from_document(document)
 
     def test_non_finite_manual_commands_stop_outputs_and_report_error(self) -> None:
         device = CRAH_UNITS[0]

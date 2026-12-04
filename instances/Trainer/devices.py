@@ -5,6 +5,7 @@ from equipment import (
 	Register,
 	WritableRegister,
 	coil_gated,
+	crah_chw,
 	dew_point_fahrenheit,
 	linear,
 	manual_override,
@@ -51,9 +52,6 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 	temperature_period = 42.0 + index
 	fan_period = 55.0 + index * 2.0
 	fan_power = 1.6 + index * 0.1
-	valve_position = coil_gated(
-		8, manual_override(1, 55, sine(7.5, 65.0 + index, 54.0 + load_shift)),
-	)
 	fan_speed = sine(90.0, fan_period, (65.0 + load_shift) * 18.0)
 	fan_feedback_addresses = (6, 11, 28, 21, 25, 15, 110, 112)
 	fan_ecm_addresses = (80, 82, 84, 86, 88, 90, 106, 108)
@@ -139,25 +137,25 @@ def make_crah(unit_id: int, index: int) -> Equipment:
 			WritableRegister(169, "CHW/CHWV_Max_Flow", 100.0),
 		],
 		holding_registers=[
-			Register(0, "CHW/CHWV_Cmd", valve_position),
+			Register(0, "CHW/CHWV_Cmd", crah_chw("command")),
 			Register(2, "Fan/Fan_Spd_Cmd", fan_output(sine(5.0, fan_period, 65.0 + load_shift))),
 			*[
 				Register(address, f"Fan/Fan_{fan:02d}/Fan_Spd_Fdbk", coil_gated(99 + fan, fan_speed), data_type="uint16")
 				for fan, address in enumerate(fan_feedback_addresses, start=1)
 			],
-			Register(31, "Supply_Air/SAT", sine(1.0, temperature_period, 56.0 + temperature_shift)),
+			Register(31, "Supply_Air/SAT", crah_chw("temperature")),
 			Register(35, "System/Filter_DP", sine(0.02, 32.0 + index, 0.25 + index * 0.025)),
-			Register(37, "CHW/CHWV_Fdbk", valve_position),
+			Register(37, "CHW/CHWV_Fdbk", crah_chw("feedback")),
 			Register(78, "Return_Air/RAT", sine(1.5, temperature_period, 75.0 + temperature_shift)),
-			Register(126, "CHW/CHW_Flow_Pct", valve_position),
-			Register(128, "CHW/CHW_Flow", valve_position),
+			Register(126, "CHW/CHW_Flow_Pct", crah_chw("flow_percent")),
+			Register(128, "CHW/CHW_Flow", crah_chw("flow")),
 			*[
 				Register(130 + (fan - 1) * 2, f"Fan/Fan_{fan:02d}/Fan_Pwr", power)
 				for fan, power in enumerate(fan_powers, start=1)
 			],
 			Register(146, "Fan/Fan_Total_Pwr", sum_automation(fan_powers)),
-			Register(148, "CHW/CHWV_Deviation", sine(0.0, 60.0, 0.0)),
-			Register(167, "System/Delta_T", sine(0.5, temperature_period, 19.0)),
+			Register(148, "CHW/CHWV_Deviation", crah_chw("deviation")),
+			Register(167, "System/Delta_T", crah_chw("delta_t")),
 		],
 	)
 
