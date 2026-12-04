@@ -179,10 +179,10 @@ def make_ths_gateway(unit_id: int, gateway_index: int) -> Equipment:
 			Register(base_address, f"Sensor {sensor_number} battery low setpoint", sine(0.08, 60.0 + sensor_number, 3.2)),
 		)
 		input_registers.extend([
-			Register(base_address, f"Sensor {sensor_number} temperature", sine(1.0 + sensor_number * 0.03, 40.0 + sensor_number, 67.0 + sensor_number * 0.4)),
-			Register(base_address + 2, f"Sensor {sensor_number} humidity", sine(1.0 + sensor_number * 0.02, 36.0 + sensor_number, 43.0 + sensor_number * 0.6)),
-			Register(base_address + 4, f"Sensor {sensor_number} battery voltage", sine(0.05, 50.0 + sensor_number, 3.75 - sensor_number * 0.015)),
-			Register(base_address + 6, f"Sensor {sensor_number} signal strength", sine(4.0, 45.0 + sensor_number, 90.0 - sensor_number * 1.5)),
+			Register(base_address, f"Sensor {sensor_number} temperature", sine(1.0 + sensor_number * 0.03, 40.0 + sensor_number, 67.0 + sensor_number * 0.1)),
+			Register(base_address + 2, f"Sensor {sensor_number} humidity", sine(1.0 + sensor_number * 0.02, 36.0 + sensor_number, 43.0 + sensor_number * 0.1)),
+			Register(base_address + 4, f"Sensor {sensor_number} battery voltage", sine(0.05, 50.0 + sensor_number, 3.75 - sensor_number * 0.01)),
+			Register(base_address + 6, f"Sensor {sensor_number} signal strength", sine(4.0, 45.0 + sensor_number, 90.0 - sensor_number * 1.2)),
 		])
 
 	return Equipment(
